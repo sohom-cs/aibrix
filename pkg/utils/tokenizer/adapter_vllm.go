@@ -17,7 +17,9 @@ limitations under the License.
 package tokenizer
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
 
 	"github.com/bytedance/sonic"
 )
@@ -25,6 +27,9 @@ import (
 const (
 	vllmTokenizePath   = "/tokenize"
 	vllmDetokenizePath = "/detokenize"
+
+	vllmRenderResponsesPath = "/v1/responses/render"
+	vllmRenderMessagesPath  = "/v1/messages/render"
 )
 
 // vllmAdapter implements engineAdapter for vLLM inference engine
@@ -126,6 +131,45 @@ func (va *vllmAdapter) PrepareTokenizeRequest(input TokenizeInput) (interface{},
 	default:
 		return nil, fmt.Errorf("unsupported input type: %s", input.Type)
 	}
+}
+
+// PrepareRenderRequest prepares a render request for vLLM: the client's body, for the model
+// the engine serves. mm_payload "none" leaves the processed images out of the response.
+//
+// The render endpoint rejects previous_response_id. Only the engine has the stored turns it
+// names, and it puts them after the instructions and tools, so the tokens match up to there.
+func (va *vllmAdapter) PrepareRenderRequest(input TokenizeInput) (string, json.RawMessage, error) {
+	path := vllmRenderResponsesPath
+	if input.Type == MessagesInput {
+		path = vllmRenderMessagesPath
+	}
+	fields := maps.Clone(input.Fields)
+	if fields == nil {
+		return "", nil, fmt.Errorf("the request body is not a JSON object")
+	}
+	delete(fields, "previous_response_id")
+	fields["mm_payload"] = json.RawMessage(`"none"`)
+	if va.model != "" {
+		model, err := json.Marshal(va.model)
+		if err != nil {
+			return "", nil, fmt.Errorf("failed to encode model name: %w", err)
+		}
+		fields["model"] = model
+	}
+	body, err := json.Marshal(fields)
+	return path, body, err
+}
+
+// ParseRenderResponse parses a vLLM render response
+func (va *vllmAdapter) ParseRenderResponse(data []byte) (*TokenizeResult, error) {
+	var resp vllmRenderResponse
+	if err := sonic.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("failed to parse render response: %w", err)
+	}
+	if len(resp.TokenIDs) == 0 {
+		return nil, fmt.Errorf("the render response has no token_ids")
+	}
+	return &TokenizeResult{Count: len(resp.TokenIDs), Tokens: resp.TokenIDs}, nil
 }
 
 // PrepareDetokenizeRequest prepares a detokenize request for vLLM

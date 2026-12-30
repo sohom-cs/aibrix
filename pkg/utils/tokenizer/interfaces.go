@@ -16,7 +16,10 @@ limitations under the License.
 
 package tokenizer
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+)
 
 // Tokenizer is the basic tokenizer interface for backward compatibility
 type Tokenizer interface {
@@ -75,4 +78,12 @@ type engineAdapter interface {
 	SupportsTokenization() bool
 	SupportsDetokenization() bool
 	SupportsChat() bool
+}
+
+// renderAdapter is implemented by engines with an endpoint that returns the prompt tokens
+// of a Responses or Messages request. The engine turns those bodies into chat messages by
+// its own rules, so /tokenize can't be asked for them.
+type renderAdapter interface {
+	PrepareRenderRequest(input TokenizeInput) (path string, body json.RawMessage, err error)
+	ParseRenderResponse(data []byte) (*TokenizeResult, error)
 }

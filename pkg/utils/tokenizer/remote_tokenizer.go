@@ -18,7 +18,10 @@ package tokenizer
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,6 +36,8 @@ type remoteTokenizerImpl struct {
 	config  RemoteTokenizerConfig
 	client  *httpClient
 	adapter engineAdapter
+	// noRender is set once the engine has answered that it has no render endpoint.
+	noRender atomic.Bool
 }
 
 // NewRemoteTokenizer creates a new remote tokenizer instance
@@ -101,6 +106,10 @@ func (t *remoteTokenizerImpl) TokenizeWithOptions(ctx context.Context, input Tok
 		}
 	}
 
+	if input.Type == ResponsesInput || input.Type == MessagesInput {
+		return t.render(ctx, input)
+	}
+
 	// Apply defaults if not specified
 	if input.Type == ChatInput && !t.adapter.SupportsChat() {
 		return nil, ErrUnsupportedOperation{
@@ -137,6 +146,47 @@ func (t *remoteTokenizerImpl) TokenizeWithOptions(ctx context.Context, input Tok
 		}
 	}
 
+	return result, nil
+}
+
+// render gets the prompt tokens of a request from the engine's render endpoint. vLLM serves
+// it only with --enable-scale-out. An engine that answers 404 isn't asked again.
+func (t *remoteTokenizerImpl) render(ctx context.Context, input TokenizeInput) (*TokenizeResult, error) {
+	adapter, ok := t.adapter.(renderAdapter)
+	if !ok || t.noRender.Load() {
+		return nil, ErrUnsupportedOperation{
+			Engine:    t.config.Engine,
+			Operation: "rendering of " + string(input.Type) + " requests",
+		}
+	}
+
+	path, body, err := adapter.PrepareRenderRequest(input)
+	if err != nil {
+		return nil, ErrTokenizationFailed{
+			Message: "failed to prepare request",
+			Cause:   err,
+		}
+	}
+
+	respData, err := t.client.Post(ctx, path, body)
+	if err != nil {
+		var httpErr ErrHTTPRequest
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+			t.noRender.Store(true)
+		}
+		return nil, ErrTokenizationFailed{
+			Message: "request failed",
+			Cause:   err,
+		}
+	}
+
+	result, err := adapter.ParseRenderResponse(respData)
+	if err != nil {
+		return nil, ErrTokenizationFailed{
+			Message: "failed to parse response",
+			Cause:   err,
+		}
+	}
 	return result, nil
 }
 
@@ -229,3 +279,4 @@ func validateRemoteConfig(c *RemoteTokenizerConfig) error {
 // Ensure remoteTokenizerImpl implements remoteTokenizer interface
 var _ remoteTokenizer = (*remoteTokenizerImpl)(nil)
 var _ ContextTokenizer = (*remoteTokenizerImpl)(nil)
+var _ renderAdapter = (*vllmAdapter)(nil)

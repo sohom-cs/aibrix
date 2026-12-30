@@ -17,8 +17,12 @@ limitations under the License.
 package tokenizer
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -113,4 +117,57 @@ func TestVLLMAdapterPrepareCompletionTokenizeRequest(t *testing.T) {
 		require.NoError(t, err)
 		assert.JSONEq(t, `{"model":"m","prompt":"hi","add_special_tokens":true}`, mustJSON(t, marshalRequest(t, req)))
 	})
+}
+
+// A render request is the client's body for the engine's model, without the fields the
+// endpoint rejects or answers with a large payload.
+func TestVLLMRenderRequest(t *testing.T) {
+	fields := map[string]json.RawMessage{
+		"model":                json.RawMessage(`"my-lora"`),
+		"instructions":         json.RawMessage(`"a \"b\" <c>"`),
+		"input":                json.RawMessage(`[{"type":"reasoning","summary":[]}]`),
+		"previous_response_id": json.RawMessage(`"resp_1"`),
+		`a "quoted" key`:       json.RawMessage(`12345678901234567890`),
+	}
+	adapter := newVLLMAdapter("base-model")
+	path, body, err := adapter.PrepareRenderRequest(TokenizeInput{Type: ResponsesInput, Fields: fields})
+	require.NoError(t, err)
+	assert.Equal(t, "/v1/responses/render", path)
+	assert.JSONEq(t, `{"model":"base-model","instructions":"a \"b\" <c>","input":[{"type":"reasoning","summary":[]}],`+
+		`"a \"quoted\" key":12345678901234567890,"mm_payload":"none"}`, string(body))
+	assert.Contains(t, string(body), "12345678901234567890", "numbers are not re-encoded")
+	assert.Contains(t, fields, "previous_response_id", "the client's fields are not changed")
+
+	path, _, err = adapter.PrepareRenderRequest(TokenizeInput{Type: MessagesInput, Fields: fields})
+	require.NoError(t, err)
+	assert.Equal(t, "/v1/messages/render", path)
+
+	_, _, err = adapter.PrepareRenderRequest(TokenizeInput{Type: ResponsesInput})
+	assert.Error(t, err, "the body is not a JSON object")
+
+	_, err = adapter.ParseRenderResponse([]byte(`{"error":{"message":"x"}}`))
+	assert.Error(t, err, "a response without tokens")
+}
+
+// Only a 404 says that the engine has no render endpoint.
+func TestRemoteTokenizerRenderErrors(t *testing.T) {
+	for status, wantCalls := range map[int]int{http.StatusNotFound: 1, http.StatusBadRequest: 2} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			tok, err := NewRemoteTokenizer(RemoteTokenizerConfig{Engine: "vllm", Endpoint: server.URL, Timeout: time.Second})
+			require.NoError(t, err)
+			for range 2 {
+				_, err = tok.(ExtendedTokenizer).TokenizeWithOptions(context.Background(), TokenizeInput{
+					Type: ResponsesInput, Fields: map[string]json.RawMessage{"input": json.RawMessage(`"hi"`)},
+				})
+				assert.Error(t, err)
+			}
+			assert.Equal(t, wantCalls, calls)
+		})
+	}
 }

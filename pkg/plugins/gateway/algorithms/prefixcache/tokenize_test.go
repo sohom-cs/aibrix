@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -499,6 +500,62 @@ func lastChatCall(t *testing.T, calls chan tokenizeCall) tokenizeCall {
 			require.NotNil(t, chat, "no chat tokenize request recorded")
 			return *chat
 		}
+	}
+}
+
+// Responses and Messages requests are tokenized by vLLM's render endpoint, so their tokens match
+// the blocks a pod reports. Without that endpoint the plain prompt text is tokenized as before.
+func TestKVSyncRendersResponsesAndMessages(t *testing.T) {
+	const responses = `{"model":"test-model","instructions":"Be brief.","input":"hello","previous_response_id":"resp_1"}`
+	const messages = `{"model":"test-model","system":"Be brief.","messages":[{"role":"user","content":"hello"}]}`
+	rendered := make([]int, 16)
+	for i := range rendered {
+		rendered[i] = 2001 + i
+	}
+	for _, tc := range []struct {
+		name, path, body, engine string
+		renders                  bool
+		wantPaths                []string
+		wantScore                float64
+	}{
+		{"responses", "/v1/responses?stream=true", responses, "vllm", true, []string{"/v1/responses/render", "/v1/responses/render"}, 100},
+		{"messages", "/v1/messages", messages, "vllm", true, []string{"/v1/messages/render", "/v1/messages/render"}, 100},
+		{"vllm_without_scale_out", "/v1/responses", responses, "vllm", false, []string{"/v1/responses/render", "/tokenize", "/tokenize"}, 0},
+		{"sglang", "/v1/responses", responses, "sglang", false, []string{"/tokenize", "/tokenize"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				switch {
+				case r.URL.Path == "/tokenize":
+					_ = json.NewEncoder(w).Encode(map[string]any{"tokens": []int{1, 2, 3}, "count": 3})
+				case tc.renders:
+					_ = json.NewEncoder(w).Encode(map[string]any{"token_ids": rendered, "sampling_params": map[string]any{}})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			router, pods := newPrefixContextRouter(t, newEngineTokenizer(t, tc.engine, server.URL), true)
+			require.NoError(t, router.kvSyncRouter.syncIndexer.ProcessBlockStored(syncindexer.BlockStored{
+				BlockHashes: []int64{9000},
+				Tokens:      [][]byte{tokenizer.IntToByteArray(rendered)},
+				ModelName:   "test-model",
+				LoraID:      -1,
+				SourcePod:   pods.All()[0].Namespace + "/" + pods.All()[0].Name,
+			}))
+			for i := range 2 {
+				ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "test-model", "hello", fmt.Sprintf("render-%d", i), "")
+				t.Cleanup(ctx.Delete)
+				ctx.ReqPath, ctx.ReqBody = tc.path, []byte(tc.body)
+				scores, _, err := router.kvSyncRouter.ScoreAll(ctx, pods)
+				require.NoError(t, err)
+				assert.InDelta(t, tc.wantScore, scores[0], 0.01)
+			}
+			assert.Equal(t, tc.wantPaths, paths)
+		})
 	}
 }
 

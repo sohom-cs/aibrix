@@ -152,6 +152,8 @@ SGLang caches a request that sets ``cache_salt`` apart from requests with anothe
 
 For vLLM pods, the gateway sends a chat request's ``messages``, ``tools``, ``chat_template``, ``chat_template_kwargs``, ``mm_processor_kwargs``, ``continue_final_message``, ``reasoning_effort`` and ``documents``, so vLLM renders them as it does for the request itself. vLLM's ``/tokenize`` renders ``reasoning_effort`` and ``documents`` from v0.35.0. Earlier versions ignore them, so a request whose template renders them, such as gpt-oss with a non-default ``reasoning_effort`` or a RAG template with ``documents``, does not match vLLM's blocks.
 
+vLLM renders ``/v1/responses`` and ``/v1/messages`` requests itself. The gateway sends their body to ``/v1/responses/render`` or ``/v1/messages/render`` on the same endpoint as ``/tokenize`` and matches the tokens it gets back. vLLM 0.34.0 and later serve both with ``--enable-scale-out``, which also opens vLLM's token-in, token-out endpoints on the pod. Without the flag, and for SGLang pods, the gateway tokenizes the plain prompt text of these requests, which matches none of the blocks the pods report.
+
 Deployment
 ----------
 
