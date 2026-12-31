@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -442,6 +443,40 @@ func (k *kvSyncPrefixCacheRouter) tokenizeCompletionRequest(ctx *types.RoutingCo
 	return tokenizer.IntToByteArray(result.Tokens)
 }
 
+// tokenizeRenderedRequest gets the tokens of a Responses or Messages request from the
+// engine's render endpoint. The engine turns these bodies into chat messages by its own
+// rules, so only it knows the prompt it prefills. An engine without that endpoint gets the
+// plain prompt text instead: it matches no block the engine reports, but a repeated prompt
+// still goes to the pod this gateway chose before. Any other failure is not followed by a
+// second call, because the engine may be slow already.
+func (k *kvSyncPrefixCacheRouter) tokenizeRenderedRequest(ctx *types.RoutingContext, tok tokenizer.Tokenizer, inputType tokenizer.TokenizeInputType) ([]byte, error) {
+	renderer, ok := tok.(tokenizer.RenderTokenizer)
+	if !ok || !renderer.CanRender(inputType) {
+		return k.tokenizePromptText(ctx, tok)
+	}
+	result, err := renderer.Render(requestContext(ctx), inputType, ctx.ReqBody)
+	if err != nil {
+		// A tokenizer failure must not hide cancellation of the client request.
+		if ctx.Context != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var unsupported tokenizer.ErrUnsupportedOperation
+		if errors.As(err, &unsupported) {
+			return k.tokenizePromptText(ctx, tok)
+		}
+		klog.V(4).InfoS("the engine did not render the request, skipping prefix matching",
+			"request_id", ctx.RequestID,
+			"error", err)
+		recordTokenizeSkipped(ctx, skipReasonTokenizeError)
+		return nil, nil
+	}
+	tokens := tokenizer.IntToByteArray(result.Tokens)
+	if klog.V(4).Enabled() {
+		logRequestTokens(ctx, tokens)
+	}
+	return tokens, nil
+}
+
 // requestContext is the client request's context, for the tokenizer's HTTP request. A
 // legacy RoutingContext may carry none, and the request cannot be built without one.
 func requestContext(ctx *types.RoutingContext) context.Context {
@@ -452,8 +487,9 @@ func requestContext(ctx *types.RoutingContext) context.Context {
 }
 
 // tokenize gets the tokens the engine prefills for a request, so the hashes line up
-// with the blocks it reports in KV events: chat requests through the chat template
-// and completions from their own prompt, as the engine does. Route, ScoreAll and
+// with the blocks it reports in KV events: chat requests through the chat template,
+// completions from their own prompt, as the engine does, and Responses and Messages
+// requests from the engine's render endpoint. Route, ScoreAll and
 // PostRouteUpdate must all tokenize this way. A failed attempt caches an empty result
 // and the request is routed without prefix matching: a tokenizer that failed once is
 // not asked again, and other tokens cannot match the engine's blocks. Only
@@ -474,6 +510,10 @@ func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodLi
 			tokens = k.tokenizeChatRequest(ctx, tok)
 		case "/v1/completions":
 			tokens = k.tokenizeCompletionRequest(ctx, tok)
+		case "/v1/responses":
+			return k.tokenizeRenderedRequest(ctx, tok, tokenizer.ResponsesInput)
+		case "/v1/messages":
+			return k.tokenizeRenderedRequest(ctx, tok, tokenizer.MessagesInput)
 		default:
 			return k.tokenizePromptText(ctx, tok)
 		}

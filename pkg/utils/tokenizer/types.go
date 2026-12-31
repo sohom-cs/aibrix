@@ -29,6 +29,10 @@ const (
 	CompletionInput TokenizeInputType = "completion"
 	// ChatInput represents chat message tokenization with templates
 	ChatInput TokenizeInputType = "chat"
+	// ResponsesInput is an OpenAI Responses request, rendered by the engine
+	ResponsesInput TokenizeInputType = "responses"
+	// MessagesInput is an Anthropic Messages request, rendered by the engine
+	MessagesInput TokenizeInputType = "messages"
 )
 
 // TokenizeInput represents a unified input structure for tokenization
@@ -83,6 +87,11 @@ type vllmTokenizeResponse struct {
 	MaxModelLen int      `json:"max_model_len"`
 	Tokens      []int    `json:"tokens"`
 	TokenStrs   []string `json:"token_strs,omitempty"`
+}
+
+// vllmRenderResponse is what the gateway reads of vLLM's render response
+type vllmRenderResponse struct {
+	TokenIDs []int `json:"token_ids"`
 }
 
 // sglangTokenizeCompletionRequest is SGLang's /tokenize request for text

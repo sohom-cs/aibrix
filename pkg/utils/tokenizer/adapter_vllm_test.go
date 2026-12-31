@@ -17,8 +17,13 @@ limitations under the License.
 package tokenizer
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -113,4 +118,48 @@ func TestVLLMAdapterPrepareCompletionTokenizeRequest(t *testing.T) {
 		require.NoError(t, err)
 		assert.JSONEq(t, `{"model":"m","prompt":"hi","add_special_tokens":true}`, mustJSON(t, marshalRequest(t, req)))
 	})
+}
+
+// A render request is the client's body for the engine's model, without the field the
+// endpoint rejects.
+func TestVLLMRenderRequest(t *testing.T) {
+	const body = `{"model":"my-lora","instructions":"a \"b\" <c>","input":[{"type":"reasoning","summary":[]}],` +
+		`"previous_response_id":"resp_1","n":12345678901234567890}`
+	adapter := newVLLMAdapter("base-model")
+	path, request, err := adapter.PrepareRenderRequest(ResponsesInput, []byte(body))
+	require.NoError(t, err)
+	assert.Equal(t, "/v1/responses/render", path)
+	assert.Equal(t, `{"model":"base-model","instructions":"a \"b\" <c>","input":[{"type":"reasoning","summary":[]}],`+
+		`"n":12345678901234567890,"mm_payload":"none"}`, string(request))
+
+	path, _, err = adapter.PrepareRenderRequest(MessagesInput, []byte(body))
+	require.NoError(t, err)
+	assert.Equal(t, "/v1/messages/render", path)
+
+	_, _, err = adapter.PrepareRenderRequest(ResponsesInput, []byte(`"text"`))
+	require.Error(t, err, "the body is not a JSON object")
+
+	_, err = adapter.ParseRenderResponse([]byte(`{"error":{"message":"x"}}`))
+	assert.Error(t, err, "a response without tokens")
+}
+
+// Only a 404 says that the engine has no render endpoint, and only for that type of request.
+func TestRemoteTokenizerRenderErrors(t *testing.T) {
+	for status, canRender := range map[int]bool{http.StatusNotFound: false, http.StatusBadRequest: true} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			tok, err := NewRemoteTokenizer(RemoteTokenizerConfig{Engine: "vllm", Endpoint: server.URL, Timeout: time.Second})
+			require.NoError(t, err)
+			renderer := tok.(RenderTokenizer)
+			_, err = renderer.Render(context.Background(), ResponsesInput, []byte(`{"input":"hi"}`))
+			require.Error(t, err)
+			var unsupported ErrUnsupportedOperation
+			assert.Equal(t, !canRender, errors.As(err, &unsupported))
+			assert.Equal(t, canRender, renderer.CanRender(ResponsesInput))
+			assert.True(t, renderer.CanRender(MessagesInput))
+		})
+	}
 }

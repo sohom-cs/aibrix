@@ -18,7 +18,10 @@ package tokenizer
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"sync"
 	"time"
 )
 
@@ -33,6 +36,8 @@ type remoteTokenizerImpl struct {
 	config  RemoteTokenizerConfig
 	client  *httpClient
 	adapter engineAdapter
+	// noRender holds the request types that the engine has no render endpoint for.
+	noRender sync.Map
 }
 
 // NewRemoteTokenizer creates a new remote tokenizer instance
@@ -140,6 +145,58 @@ func (t *remoteTokenizerImpl) TokenizeWithOptions(ctx context.Context, input Tok
 	return result, nil
 }
 
+// CanRender implements RenderTokenizer.
+func (t *remoteTokenizerImpl) CanRender(inputType TokenizeInputType) bool {
+	if _, ok := t.adapter.(renderAdapter); !ok {
+		return false
+	}
+	_, missing := t.noRender.Load(inputType)
+	return !missing
+}
+
+// Render implements RenderTokenizer. vLLM serves the render endpoints only with
+// --enable-scale-out. An endpoint that answers 404 isn't asked again.
+func (t *remoteTokenizerImpl) Render(ctx context.Context, inputType TokenizeInputType, body []byte) (*TokenizeResult, error) {
+	unsupported := ErrUnsupportedOperation{
+		Engine:    t.config.Engine,
+		Operation: "rendering of " + string(inputType) + " requests",
+	}
+	adapter, ok := t.adapter.(renderAdapter)
+	if !ok {
+		return nil, unsupported
+	}
+
+	path, request, err := adapter.PrepareRenderRequest(inputType, body)
+	if err != nil {
+		return nil, ErrTokenizationFailed{
+			Message: "failed to prepare request",
+			Cause:   err,
+		}
+	}
+
+	respData, err := t.client.Post(ctx, path, request)
+	if err != nil {
+		var httpErr ErrHTTPRequest
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+			t.noRender.Store(inputType, struct{}{})
+			return nil, unsupported
+		}
+		return nil, ErrTokenizationFailed{
+			Message: "request failed",
+			Cause:   err,
+		}
+	}
+
+	result, err := adapter.ParseRenderResponse(respData)
+	if err != nil {
+		return nil, ErrTokenizationFailed{
+			Message: "failed to parse response",
+			Cause:   err,
+		}
+	}
+	return result, nil
+}
+
 // Detokenize converts tokens back to text
 func (t *remoteTokenizerImpl) Detokenize(ctx context.Context, tokens []int) (string, error) {
 	if !t.adapter.SupportsDetokenization() {
@@ -229,3 +286,5 @@ func validateRemoteConfig(c *RemoteTokenizerConfig) error {
 // Ensure remoteTokenizerImpl implements remoteTokenizer interface
 var _ remoteTokenizer = (*remoteTokenizerImpl)(nil)
 var _ ContextTokenizer = (*remoteTokenizerImpl)(nil)
+var _ RenderTokenizer = (*remoteTokenizerImpl)(nil)
+var _ renderAdapter = (*vllmAdapter)(nil)
